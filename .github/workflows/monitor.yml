@@ -1,0 +1,105 @@
+name: xidian-ma10-monitor
+
+on:
+  schedule:
+    - cron: '0,30 1-7 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xidian-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: check signal
+        env:
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+        run: |
+          python - <<'PYEOF'
+          import urllib.request, json, os, time
+          from datetime import datetime, timedelta
+
+          CODE = 'sh601179'
+          KEY = os.environ.get('SERVERCHAN_KEY', '')
+          STATE = 'state.json'
+
+          def now_bj():
+              return (datetime.utcnow() + timedelta(hours=8)).strftime('%Y-%m-%d %H:%M:%S')
+
+          def get(url, enc='utf-8'):
+              for i in range(3):
+                  try:
+                      req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://gu.qq.com/'})
+                      return urllib.request.urlopen(req, timeout=20).read().decode(enc, 'ignore')
+                  except Exception:
+                      time.sleep(2)
+              raise RuntimeError('fetch failed: ' + url)
+
+          def push(title, desp):
+              if not KEY:
+                  print('[WARN] no key')
+                  return
+              import urllib.parse
+              data = urllib.parse.urlencode({'title': title, 'desp': desp}).encode()
+              req = urllib.request.Request('https://sctapi.ftqq.com/%s.send' % KEY, data=data)
+              print('[PUSH]', urllib.request.urlopen(req, timeout=20).read().decode())
+
+          price = float(get('https://qt.gtimg.cn/q=' + CODE, 'gbk').split('~')[3])
+          data = json.loads(get('https://ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,day,,,30,qfq' % CODE))
+          node = data['data'][CODE]
+          kl = node.get('qfqday') or node.get('day')
+          closes = [float(x[2]) for x in kl]
+          ma = sum(closes[-10:]) / 10.0
+          prev = closes[-1]
+          above_prev = prev > ma
+          above_now = price > ma
+          sig = 'SELL' if (above_prev and not above_now) else ('BUY' if (not above_prev and above_now) else None)
+          print('[%s] price=%.2f prev=%.2f ma10=%.3f signal=%s' % (now_bj(), price, prev, ma, sig))
+
+          st = {}
+          try:
+              st = json.load(open(STATE))
+          except Exception:
+              pass
+          cur = 'above' if above_now else 'below'
+          if st.get('last_state') != cur:
+              day = now_bj()[:10]
+              cnt = st.get('push_date') == day and st.get('push_count', 0) or 0
+              if cnt >= 4:
+                  print('[LIMIT] daily limit')
+              else:
+                  if st.get('last_state') is None:
+                      push('【中国西电】盯盘已启动', '云端盯盘已启动。现价 %.2f / MA10 %.3f。规则：上穿MA10买入，跌破MA10卖出。' % (price, ma))
+                  elif sig == 'BUY':
+                      push('【中国西电】买入信号', '现价 %.2f 上穿 MA10(%.3f)\n时间 %s\n按规则：买入' % (price, ma, now_bj()))
+                  elif sig == 'SELL':
+                      push('【中国西电】卖出信号', '现价 %.2f 跌破 MA10(%.3f)\n时间 %s\n按规则：卖出' % (price, ma, now_bj()))
+                  st['push_date'] = day
+                  st['push_count'] = cnt + 1
+              st['last_state'] = cur
+              json.dump(st, open(STATE, 'w'))
+              print('[STATE]', st)
+          else:
+              print('[STATE] no change')
+          PYEOF
+
+      - name: save state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update state [skip ci]"
+            git push
+            echo "[STATE] pushed"
+          else
+            echo "[STATE] unchanged"
+          fi
